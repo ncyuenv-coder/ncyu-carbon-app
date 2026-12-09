@@ -1,8 +1,8 @@
+from google_api import get_google_credentials, send_html_email, record_delivery, show_delivery_report
 import streamlit as st
 import pandas as pd
 from datetime import datetime, date, timedelta
 import gspread
-from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 import streamlit_authenticator as stauth
@@ -10,9 +10,6 @@ import time
 import re
 import io
 import uuid
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 from PIL import Image
 from functools import wraps
 import random
@@ -64,8 +61,7 @@ def with_retry(max_retries=5, base_delay=2.0, backoff_factor=2.0):
 
 @with_retry(max_retries=3, base_delay=2.0)
 def update_sheet_row_safe(worksheet_title, range_name, values):
-    oauth = st.secrets["gcp_oauth"]
-    creds = Credentials(token=None, refresh_token=oauth["refresh_token"], token_uri="https://oauth2.googleapis.com/token", client_id=oauth["client_id"], client_secret=oauth["client_secret"], scopes=["https://www.googleapis.com/auth/spreadsheets"])
+    creds = get_google_credentials(scopes=["https://www.googleapis.com/auth/spreadsheets"])
     service = build('sheets', 'v4', credentials=creds)
     body = {'values': [values]}
     full_range = f"'{worksheet_title}'!{range_name}"
@@ -79,8 +75,7 @@ def update_sheet_row_safe(worksheet_title, range_name, values):
 # --- 新增：資料新增 (Append) 函數 ---
 @with_retry(max_retries=3, base_delay=2.0)
 def append_sheet_row_safe(worksheet_title, values):
-    oauth = st.secrets["gcp_oauth"]
-    creds = Credentials(token=None, refresh_token=oauth["refresh_token"], token_uri="https://oauth2.googleapis.com/token", client_id=oauth["client_id"], client_secret=oauth["client_secret"], scopes=["https://www.googleapis.com/auth/spreadsheets"])
+    creds = get_google_credentials(scopes=["https://www.googleapis.com/auth/spreadsheets"])
     service = build('sheets', 'v4', credentials=creds)
     body = {'values': [values]}
     full_range = f"'{worksheet_title}'!A:A"
@@ -95,8 +90,7 @@ def append_sheet_row_safe(worksheet_title, values):
 # --- 新增：資料刪除 (Delete) 函數 ---
 @with_retry(max_retries=3, base_delay=2.0)
 def delete_sheet_row_safe(worksheet_title, row_index):
-    oauth = st.secrets["gcp_oauth"]
-    creds = Credentials(token=None, refresh_token=oauth["refresh_token"], token_uri="https://oauth2.googleapis.com/token", client_id=oauth["client_id"], client_secret=oauth["client_secret"], scopes=["https://www.googleapis.com/auth/spreadsheets"])
+    creds = get_google_credentials(scopes=["https://www.googleapis.com/auth/spreadsheets"])
     service = build('sheets', 'v4', credentials=creds)
     
     # 1. 取得目標工作表的 sheetId (Delete API 需要 ID 而非標題)
@@ -284,8 +278,7 @@ DEVICE_ORDER = ["公務車輛(GV-1-)", "乘坐式割草機(GV-2-)", "乘坐式�
 # 僅獲取 Drive Service 用於下載圖片
 @st.cache_resource
 def init_google_drive():
-    oauth = st.secrets["gcp_oauth"]
-    creds = Credentials(token=None, refresh_token=oauth["refresh_token"], token_uri="https://oauth2.googleapis.com/token", client_id=oauth["client_id"], client_secret=oauth["client_secret"], scopes=["https://www.googleapis.com/auth/drive"])
+    creds = get_google_credentials(scopes=["https://www.googleapis.com/auth/drive"])
     drive = build('drive', 'v3', credentials=creds)
     return drive
 
@@ -298,8 +291,7 @@ except Exception as e:
 # [效能提升] 延長 TTL 到 1 小時，且將資料清洗運算全數前置於 Cache 中！
 @st.cache_data(ttl=3600, show_spinner="🔄 正在從資料庫同步並處理資料...") 
 def load_fuel_data():
-    oauth = st.secrets["gcp_oauth"]
-    creds = Credentials(token=None, refresh_token=oauth["refresh_token"], token_uri="https://oauth2.googleapis.com/token", client_id=oauth["client_id"], client_secret=oauth["client_secret"], scopes=["https://www.googleapis.com/auth/spreadsheets"])
+    creds = get_google_credentials(scopes=["https://www.googleapis.com/auth/spreadsheets"])
     gc = gspread.authorize(creds)
     sh = gc.open_by_key(SHEET_ID)
     
@@ -350,24 +342,7 @@ df_equip_full, df_records, eq_cols, rec_cols, ws_equip_title, ws_record_title = 
 # 4. 輔助功能 (Email & 圖片下載)
 # ==========================================
 def send_system_email(to_email, subject, body):
-    try:
-        smtp_cfg = st.secrets.get("smtp", {})
-        if not smtp_cfg: return False, "系統尚未設定 SMTP 參數"
-        if not str(to_email).strip() or str(to_email).strip().lower() in ['nan', 'none', '']: return False, "無效的信箱"
-        
-        msg = MIMEMultipart()
-        msg['From'] = smtp_cfg.get("email", "noreply@system.com")
-        msg['To'] = str(to_email).strip()
-        msg['Subject'] = subject
-        msg.attach(MIMEText(body, 'html'))
-        
-        server = smtplib.SMTP(smtp_cfg["server"], smtp_cfg["port"])
-        server.starttls()
-        server.login(smtp_cfg["email"], smtp_cfg["password"])
-        server.send_message(msg)
-        server.quit()
-        return True, "發送成功"
-    except Exception as e: return False, f"發信失敗: {str(e)}"
+    return send_html_email(to_email, subject, body)
 
 @st.cache_data(ttl=86400, show_spinner=False, max_entries=100)
 def get_cached_file_from_drive(url):
@@ -699,7 +674,7 @@ def render_tab2_notify(df_records, df_equip_full):
                 st.success("所有單位皆已申報，無須寄信。")
             else:
                 with st.spinner("正在發送信件..."):
-                    success_count, fail_count = 0, 0
+                    delivery_report = []
                     for unit in target_units:
                         unit_eqs = df_eq[(df_eq['填報單位'] == unit) & (df_eq['申報狀態'] == '❌ 未申報' if "過濾寄送" in send_target else True)]
                         emails = [test_email] if "測試模式" in test_mode else unit_eqs['電子郵件'].unique()
@@ -719,11 +694,10 @@ def render_tab2_notify(df_records, df_equip_full):
                                     
                                 final_body += "<br><span style='color:#7F8C8D;font-size:12px;'>(系統自動發送)</span>"
                                 
-                                ok, msg = send_system_email(email, sub_input, final_body)
-                                if ok: success_count += 1
-                                else: fail_count += 1
+                                result = send_system_email(email, sub_input, final_body)
+                                record_delivery(delivery_report, email, result)
                     
-                    st.success(f"寄送完畢！成功: {success_count} 封，失敗/無效: {fail_count} 封。")
+                    show_delivery_report(delivery_report)
 
     else:
         c_f1, c_f2 = st.columns(2)
@@ -839,7 +813,7 @@ def render_tab2_notify(df_records, df_equip_full):
                     st.warning("⚠️ 尚未勾選任何設備，無信件寄出。")
                 else:
                     with st.spinner("正在發送催報信件..."):
-                        success_count, fail_count = 0, 0
+                        delivery_report = []
                         for unit in target_units_send:
                             unit_eqs = df_to_send[df_to_send['填報單位'] == unit]
                             emails = [test_email] if "測試模式" in test_mode else unit_eqs['電子郵件'].unique()
@@ -863,11 +837,10 @@ def render_tab2_notify(df_records, df_equip_full):
                                             
                                     final_body += "<br><span style='color:#7F8C8D;font-size:12px;'>(系統自動發送)</span>"
                                     
-                                    ok, msg = send_system_email(email, sub_input, final_body)
-                                    if ok: success_count += 1
-                                    else: fail_count += 1
+                                    result = send_system_email(email, sub_input, final_body)
+                                    record_delivery(delivery_report, email, result)
                         
-                        st.success(f"寄送完畢！成功: {success_count} 封，失敗: {fail_count} 封。")
+                        show_delivery_report(delivery_report)
 
 
 # ==========================================
