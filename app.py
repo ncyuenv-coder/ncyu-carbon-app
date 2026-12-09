@@ -1,3 +1,5 @@
+from google.auth.exceptions import RefreshError
+from google_api import GoogleConfigurationError
 import streamlit as st
 import streamlit_authenticator as stauth
 import time
@@ -117,6 +119,9 @@ if "token" in query_params:
     try:
         with st.spinner("系統資料安全連線中，請稍候..."):
             pg.run()
+    except (RefreshError, GoogleConfigurationError):
+        st.error("Google 授權設定無效或已失效，請通知管理員檢查 OAuth 憑證；完成後再重新載入頁面。")
+        st.stop()
     except Exception as e:
         st.warning("⚠️ 系統正在載入最新資料或遇到短暫網路波動，為您重新連線中...")
         time.sleep(1.5)
@@ -196,6 +201,9 @@ if st.session_state.get("authentication_status"):
     try:
         with st.spinner("網頁與資料庫連線載入中，請稍候..."):
             pg.run()
+    except (RefreshError, GoogleConfigurationError):
+        st.error("Google 授權設定無效或已失效，請通知管理員檢查 OAuth 憑證；完成後再重新載入頁面。")
+        st.stop()
     except Exception as e:
         st.warning("⚠️ 系統讀取資料時遇到短暫網路延遲，正在為您自動重試...")
         time.sleep(1.5)

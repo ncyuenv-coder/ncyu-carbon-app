@@ -1,17 +1,14 @@
+from google_api import get_google_credentials, send_html_email, record_delivery, show_delivery_report
 import streamlit as st
 import pandas as pd
 import gspread
 import uuid
 import datetime
-import smtplib
 import time
 import io
 import re
 import fitz  # PyMuPDF 用於將 PDF 轉為圖片
 from PIL import Image, ImageOps  # 新增：ImageOps 用於校正手機相機旋轉
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from gspread.utils import rowcol_to_a1
 import streamlit_authenticator as stauth
@@ -107,10 +104,8 @@ def with_retry(max_retries=3, base_delay=1.5):
         return wrapper
     return decorator
 
-@st.cache_resource
 def get_credentials():
-    oauth_secrets = st.secrets["gcp_oauth"]
-    return Credentials(token=None, refresh_token=oauth_secrets["refresh_token"], client_id=oauth_secrets["client_id"], client_secret=oauth_secrets["client_secret"], token_uri="https://oauth2.googleapis.com/token")
+    return get_google_credentials()
 
 def get_gc(): return gspread.authorize(get_credentials())
 
@@ -135,13 +130,7 @@ def safe_delete_row(worksheet, idx): worksheet.delete_rows(idx)
 def batch_update_safe(worksheet, updates): worksheet.batch_update(updates)
 
 def send_email_action(to_email, subject, html_body):
-    try:
-        sender_email = st.secrets["smtp"]["email"]; app_password = st.secrets["smtp"]["password"]; smtp_server = st.secrets["smtp"]["server"]; smtp_port = st.secrets["smtp"]["port"]
-        msg = MIMEMultipart('alternative'); msg['Subject'] = subject; msg['From'] = sender_email; msg['To'] = to_email
-        msg.attach(MIMEText(html_body, 'html'))
-        server = smtplib.SMTP(smtp_server, smtp_port); server.starttls(); server.login(sender_email, app_password)
-        server.send_message(msg); server.quit(); return True
-    except Exception as e: return False
+    return send_html_email(to_email, subject, html_body)
 
 def generate_styled_email_html(email_body_text, title="溫室氣體盤查 氣體鋼瓶通知"):
     html_content = email_body_text.replace("\n", "<br>")
@@ -359,6 +348,12 @@ def main():
 
     tab1, tab2, tab3, tab4 = st.tabs(["📧 批次發送作業", "📊 回報進度追蹤與稽催", "📈 盤查範疇之氣體鋼瓶資料庫及年度購買量管理", "🛠️ 庫存資料管理"])
 
+    if "gas_last_delivery_report" in st.session_state:
+        st.caption("最近一次鋼瓶通知寄送結果（本次登入期間）")
+        show_delivery_report(st.session_state["gas_last_delivery_report"])
+        if not st.session_state.get("gas_delivery_records_saved", False):
+            st.error("郵件已嘗試寄送，但追蹤紀錄尚未確認寫入試算表。請管理員先核對寄件備份與試算表，勿直接再次按寄送。")
+
     with tab1:
         st.markdown("### 🔄 建立新一期盤查通知")
         if df_inv.empty: st.warning("⚠️ 氣體鋼瓶資料庫尚無任何紀錄，無法執行發送作業。")
@@ -397,7 +392,7 @@ def main():
                 else:
                     my_bar = st.progress(0, text="處理中...")
                     grouped = labs.groupby(['系所', '實驗室老師', '電子郵件'])
-                    all_appends, success_count, total_groups = [], 0, len(grouped)
+                    all_appends, delivery_report, total_groups = [], [], len(grouped)
                     now_time = datetime.datetime.now().strftime("%Y/%m/%d %H:%M:%S")
                     
                     for idx, ((dept, mgr, email), group) in enumerate(grouped):
@@ -414,15 +409,17 @@ def main():
                         html_wrap = generate_styled_email_html(mail_content, title=batch_name)
                         subject_content = batch_subject.replace("{批次名稱}", batch_name)
                         
-                        if send_email_action(target_email, subject_content, html_wrap):
-                            success_count += 1
-                            for record in all_appends[-len(group):]: record[8] = "發送成功"
-                        else:
-                            for record in all_appends[-len(group):]: record[8] = "發送失敗"
+                        result = send_email_action(target_email, subject_content, html_wrap)
+                        record_delivery(delivery_report, target_email, result)
+                        delivery_status = "發送成功" if result.ok else ("寄送待確認" if result.uncertain else "發送失敗")
+                        for record in all_appends[-len(group):]: record[8] = delivery_status
                         my_bar.progress((idx+1)/total_groups, text=f"發送中 ({idx+1}/{total_groups})")
                     
-                    safe_append_rows(get_gc().open_by_key(SHEET_ID).worksheet('發送紀錄與金鑰'), all_appends)
-                    st.success(f"✅ 完成！成功寄出 {success_count} 位老師。")
+                    st.session_state["gas_last_delivery_report"] = delivery_report
+                    st.session_state["gas_delivery_records_saved"] = False
+                    if all_appends:
+                        safe_append_rows(get_gc().open_by_key(SHEET_ID).worksheet('發送紀錄與金鑰'), all_appends)
+                    st.session_state["gas_delivery_records_saved"] = True
                     time.sleep(2); load_data.clear(); st.rerun()
 
     with tab2:
@@ -482,7 +479,7 @@ def main():
                     else:
                         my_bar_f = st.progress(0, text="全面稽催處理中...")
                         grouped_all = pending.groupby(['系所', '實驗室老師', '電子郵件'])
-                        f_count = 0; total_f = len(grouped_all)
+                        delivery_report = []; total_f = len(grouped_all)
                         
                         for idx, ((dept, mgr, email), group) in enumerate(grouped_all):
                             target = f_test_email if follow_mode else email
@@ -494,9 +491,10 @@ def main():
                             html_wrap = generate_styled_email_html(mail_content, title="氣體鋼瓶盤查 稽催提醒")
                             subject_content = f_subject.replace("{年度}", f_data_year)
                             
-                            if send_email_action(target, subject_content, html_wrap): f_count += 1
+                            result = send_email_action(target, subject_content, html_wrap)
+                            record_delivery(delivery_report, target, result)
                             my_bar_f.progress((idx+1)/total_f, text=f"發送中 ({idx+1}/{total_f})")
-                        st.success(f"✅ 全面稽催發送完成 (共寄出 {f_count} 封信)。")
+                        show_delivery_report(delivery_report)
 
                 # 個別系所區塊
                 for dept in pending['系所'].unique():
@@ -512,7 +510,7 @@ def main():
                             if st.button(f"✉️ 獨立稽催 {dept}", key=f"f_{dept}"):
                                 if follow_mode and not f_test_email: st.error("請輸入測試信箱！")
                                 else:
-                                    f_count = 0
+                                    delivery_report = []
                                     for (mgr, email), group in grouped_pending:
                                         target = f_test_email if follow_mode else email
                                         display_mgr = re.sub(r'^[a-zA-Z0-9]+\s+', '', str(mgr))
@@ -523,8 +521,9 @@ def main():
                                         html_wrap = generate_styled_email_html(mail_content, title="氣體鋼瓶盤查 稽催提醒")
                                         subject_content = f_subject.replace("{年度}", f_data_year)
                                         
-                                        if send_email_action(target, subject_content, html_wrap): f_count += 1
-                                    st.success(f"✅ {dept} 稽催發送完成 ({f_count} 封信)。")
+                                        result = send_email_action(target, subject_content, html_wrap)
+                                        record_delivery(delivery_report, target, result)
+                                    show_delivery_report(delivery_report)
 
     with tab3:
         render_dashboard(df_inv, df_pur)
